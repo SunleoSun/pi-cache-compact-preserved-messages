@@ -93,6 +93,7 @@ import {
   preserveDeltaTailCandidates,
   preserveDialogueBoundaryEntries,
   preserveDialogueDeltaMessages,
+  preserveDialogueRawTailMessages,
   preserveDialogueStates,
   preservedCheckpointMessages,
   preservedContextMessages,
@@ -192,6 +193,11 @@ type CompactionReportBase = {
     reasoning: number
     other: number
   }
+  dialogue?: {
+    total: number
+    user: number
+    assistant: number
+  }
   checkpoints: {
     total: number
     items: CompactionReportCheckpoint[]
@@ -232,12 +238,20 @@ function formatReportTokens(tokens: number): string {
   return Math.max(0, Math.round(tokens)).toLocaleString("en-US")
 }
 
+function formatReductionPercent(before: number, afterEstimated: number): string {
+  if (!Number.isFinite(before) || before <= 0 || !Number.isFinite(afterEstimated)) return ""
+  if (afterEstimated > before) return ""
+  const pct = ((before - afterEstimated) / before) * 100
+  return " (-" + pct.toFixed(1) + "%)"
+}
+
 export function formatCompactionReport(report: CompactionReport, expanded: boolean): string {
   const trigger = report.trigger === "manual" ? "manual" : "auto"
   const compression =
     report.compression === null || !Number.isFinite(report.compression)
       ? "∞"
       : report.compression.toFixed(1) + "x"
+  const reduction = formatReductionPercent(report.context.before, report.context.afterEstimated)
   const headline =
     trigger +
     " #" +
@@ -246,69 +260,109 @@ export function formatCompactionReport(report: CompactionReport, expanded: boole
     formatReportTokens(report.context.before) +
     " → ~" +
     formatReportTokens(report.context.afterEstimated) +
-    " tok · compacted ~" +
+    " tok" +
+    reduction +
+    " · compacted ~" +
     formatReportTokens(report.compacted.total) +
     " tok · " +
     compression
   if (!expanded) return headline
 
-  const lines = [
-    formatReportTokens(report.context.before) +
-      " → ~" +
-      formatReportTokens(report.context.afterEstimated) +
-      " tok",
-    "compacted: ~" + formatReportTokens(report.compacted.total) + " tok",
-    "raw tail kept: ~" + formatReportTokens(report.context.rawTailKept ?? 0) + " tok",
-    "compression: " + compression,
-    "",
-    "checkpoints total: ~" + formatReportTokens(report.checkpoints.total) + " tok",
-    ...report.checkpoints.items.map(
-      (checkpoint) =>
-        " checkpoint #" +
-        checkpoint.number +
-        ": ~" +
-        formatReportTokens(checkpoint.tokens) +
-        " tok" +
-        (checkpoint.isNew ? " (new)" : ""),
-    ),
-    "",
-    "compacted content:",
-    " tool calls: ~" + formatReportTokens(report.compacted.toolCalls) + " tok",
-    " tool results: ~" + formatReportTokens(report.compacted.toolResults) + " tok",
-    " reasoning: ~" + formatReportTokens(report.compacted.reasoning) + " tok",
+  const newCheckpoint =
+    report.checkpoints.items.find((item) => item.isNew) ?? report.checkpoints.items.at(-1)
+  const newCheckpointDetail =
+    newCheckpoint !== undefined
+      ? " → checkpoint #" +
+        newCheckpoint.number +
+        " (~" +
+        formatReportTokens(newCheckpoint.tokens) +
+        " tok, " +
+        compression +
+        ")"
+      : " (" + compression + ")"
+
+  const compactedParts = [
+    "tool results: ~" + formatReportTokens(report.compacted.toolResults),
+    "tool calls: ~" + formatReportTokens(report.compacted.toolCalls),
+    "reasoning: ~" + formatReportTokens(report.compacted.reasoning),
   ]
   if (report.compacted.other > 0) {
-    lines.push(" other: ~" + formatReportTokens(report.compacted.other) + " tok")
+    compactedParts.push("other: ~" + formatReportTokens(report.compacted.other))
   }
-  lines.push(
-    "",
-    "base context:",
-    " system prompt: ~" + formatReportTokens(report.baseContext.systemPrompt) + " tok",
-    " tool declarations: ~" + formatReportTokens(report.baseContext.toolDeclarations) + " tok",
-  )
+
+  const baseTotal =
+    report.baseContext.systemPrompt +
+    report.baseContext.toolDeclarations +
+    report.baseContext.otherProviderOverhead
+  const baseParts = [
+    "system ~" + formatReportTokens(report.baseContext.systemPrompt),
+    "tools ~" + formatReportTokens(report.baseContext.toolDeclarations),
+  ]
   if (report.baseContext.otherProviderOverhead > 0) {
+    baseParts.push("overhead ~" + formatReportTokens(report.baseContext.otherProviderOverhead))
+  }
+
+  const lines = [
+    trigger +
+      " #" +
+      report.checkpointNumber +
+      " · " +
+      formatReportTokens(report.context.before) +
+      " → ~" +
+      formatReportTokens(report.context.afterEstimated) +
+      " tok" +
+      reduction,
+    "",
+    "compacted: ~" + formatReportTokens(report.compacted.total) + " tok" + newCheckpointDetail,
+    "  " + compactedParts.join(" | "),
+    "  covered user messages: " +
+      (report.coveredUserMessages.length > 0 ? report.coveredUserMessages.join(", ") : "(none)"),
+    "",
+    "context after (~" + formatReportTokens(report.context.afterEstimated) + " tok):",
+    "  base: ~" + formatReportTokens(baseTotal) + " tok (" + baseParts.join(", ") + ")",
+  ]
+  if (report.dialogue !== undefined) {
     lines.push(
-      " other provider overhead: ~" +
-        formatReportTokens(report.baseContext.otherProviderOverhead) +
-        " tok",
+      "  dialogue: ~" +
+        formatReportTokens(report.dialogue.total) +
+        " tok (user ~" +
+        formatReportTokens(report.dialogue.user) +
+        ", assistant ~" +
+        formatReportTokens(report.dialogue.assistant) +
+        ")",
     )
   }
   lines.push(
-    "",
-    "covered user messages: " +
-      (report.coveredUserMessages.length > 0
-        ? report.coveredUserMessages.join(", ")
-        : "(none)"),
+    "  checkpoints (" +
+      report.checkpoints.items.length +
+      "): ~" +
+      formatReportTokens(report.checkpoints.total) +
+      " tok",
   )
+  if (report.checkpoints.items.length > 0) {
+    const checkpointLine = report.checkpoints.items
+      .map(
+        (checkpoint) =>
+          "#" +
+          checkpoint.number +
+          ": ~" +
+          formatReportTokens(checkpoint.tokens) +
+          (checkpoint.isNew ? " (new)" : ""),
+      )
+      .join(" | ")
+    lines.push("    " + checkpointLine)
+  }
+  lines.push("  raw tail kept: ~" + formatReportTokens(report.context.rawTailKept ?? 0) + " tok")
+
   if (report.mode === "standalone" && report.summary.trim().length > 0) {
     lines.push("", "tools/results summary:", "", report.summary.trim())
   }
-    return lines.join("\n")
-  }
+  return lines.join("\n")
+}
 
-  export function formatPersistentCompactionReport(report: CompactionReport): string {
-    return formatCompactionReport(report, true)
-  }
+export function formatPersistentCompactionReport(report: CompactionReport): string {
+  return formatCompactionReport(report, true)
+}
 
 const PI_NATIVE_DISABLE_STATE = Symbol.for("pi-cache-compact.pi-native-disable.v2")
 
@@ -419,9 +473,91 @@ type CompactionTokenBreakdown = {
   calibratedScale: number
 }
 
+/**
+ * Extract the compactable technical parts of an agent message list:
+ * - all `toolResult` messages;
+ * - all non-preserved `assistant` messages (tool-use, error, length, interrupted);
+ * - non-`text` blocks (e.g. `thinking`) inside completed preserved `assistant` replies,
+ *   which preserve compaction strips via `context_edit`.
+ */
+function rawTechnicalParts(messages: readonly AgentMessage[]): unknown[] {
+  const parts: unknown[] = []
+  for (const message of messages) {
+    if (message.role === "toolResult") {
+      parts.push(...convertToLlm([message]))
+      continue
+    }
+    if (message.role !== "assistant") continue
+    if (!isPreservedAssistantReply(message)) {
+      parts.push(...convertToLlm([message]))
+      continue
+    }
+    if (Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (block.type !== "text") parts.push(block)
+      }
+    }
+  }
+  return parts
+}
+
+/**
+ * Provider-reported output token count for the model-generated summary text,
+ * when plausible relative to that text's byte size (guards against tiny mock
+ * usage fixtures like `{ output: 1 }` on multi-hundred-byte summaries).
+ */
+function summaryOutputTokensOf(
+  usage: AssistantMessage["usage"] | undefined,
+  modelSummaryText: string,
+): number | undefined {
+  if (!usage || typeof usage.output !== "number" || !Number.isFinite(usage.output) || usage.output <= 0) {
+    return undefined
+  }
+  const reasoning =
+    typeof usage.reasoning === "number" && Number.isFinite(usage.reasoning) && usage.reasoning > 0
+      ? usage.reasoning
+      : 0
+  const textTokens =
+    reasoning > 0 && usage.output > reasoning ? usage.output - reasoning : usage.output
+  const rounded = Math.max(1, Math.round(textTokens))
+  const utf8Bytes = new TextEncoder().encode(modelSummaryText).byteLength
+  // No real tokenizer compresses English/code prose to more than ~12 bytes/token;
+  // floor at 2 so synthetic `{ output: 1 }` test fixtures fall back to estimation.
+  const minPlausible = Math.max(2, Math.ceil(utf8Bytes / 12))
+  return rounded >= minPlausible ? rounded : undefined
+}
+
+function historicalCheckpointItems(
+  branchEntries: readonly SessionEntry[],
+  checkpointCount: number,
+  calibratedScale: number,
+): CompactionReportCheckpoint[] {
+  const historicalStates = preserveDialogueStates(branchEntries).slice(0, checkpointCount)
+  const historicalMessages = preservedCheckpointMessages(branchEntries).slice(0, checkpointCount)
+  return historicalStates.map((state, index) => {
+    const storedOutputTokens = state.details?.checkpoint?.outputTokens
+    const tokens =
+      typeof storedOutputTokens === "number" &&
+      Number.isFinite(storedOutputTokens) &&
+      storedOutputTokens > 0
+        ? Math.round(storedOutputTokens)
+        : historicalMessages[index] === undefined
+          ? 0
+          : Math.ceil(
+              estimateMessagesTokens(convertToLlm([historicalMessages[index]])) * calibratedScale,
+            )
+    return {
+      number: state.details?.checkpoint?.number ?? index + 1,
+      tokens,
+      isNew: false,
+    }
+  })
+}
+
 function compactionMessageTokens(
   ctx: ExtensionContext,
   branchEntries: readonly SessionEntry[],
+  toolDeclarations: readonly unknown[] = [],
 ): CompactionTokenBreakdown {
   const projection = ctx.sessionManager.buildSessionProjection()
   const effectiveAgent = effectiveAgentMessages(
@@ -429,7 +565,8 @@ function compactionMessageTokens(
     branchEntries,
   )
   const liveMessages = convertToLlm(effectiveAgent)
-  const calibratedScale = tokenScale(liveMessages)
+  const toolDeclarationBaseTokens = estimateMessagesTokens(toolDeclarations)
+  const calibratedScale = tokenScale(liveMessages, toolDeclarationBaseTokens)
   const scale = unreportedTokenScale(liveMessages)
   const nonSystemMessages = liveMessages.filter((message) => message.role !== "system")
   const estimate = (messages: readonly AgentMessage[]): number =>
@@ -450,15 +587,20 @@ function compactionMessageTokens(
   const newRawCompactable = Math.max(0, nonSystemTotal - preserved)
 
   const toolResults = effectiveAgent.filter((message) => message.role === "toolResult")
-  const assistantSubset = (type: "toolCall" | "thinking"): AgentMessage[] =>
+  const assistantBlocks = (type: "toolCall" | "thinking"): unknown[] =>
     effectiveAgent.flatMap((message) => {
       if (message.role !== "assistant" || !Array.isArray(message.content)) return []
-      const content = message.content.filter((block) => block.type === type)
-      return content.length > 0 ? [{ ...message, content } as AgentMessage] : []
+      return message.content.filter((block) => block.type === type)
     })
   const rawToolResults = Math.min(newRawCompactable, estimate(toolResults))
-  const rawToolCalls = Math.min(newRawCompactable, estimate(assistantSubset("toolCall")))
-  const rawReasoning = Math.min(newRawCompactable, estimate(assistantSubset("thinking")))
+  const rawToolCalls = Math.min(
+    newRawCompactable,
+    Math.ceil(estimateMessagesTokens(assistantBlocks("toolCall")) * scale),
+  )
+  const rawReasoning = Math.min(
+    newRawCompactable,
+    Math.ceil(estimateMessagesTokens(assistantBlocks("thinking")) * scale),
+  )
   const classified = Math.min(newRawCompactable, rawToolResults + rawToolCalls + rawReasoning)
 
   return {
@@ -774,9 +916,10 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
     try {
       options = readOptions(paths)
     } catch (error) {
-      process.stderr.write(`[cache-compact] ignoring config: ${String(error)}\n`)
+      const msg = `[cache-compact] ignoring config: ${String(error)}`
+      if (!process.stderr.isTTY) process.stderr.write(`${msg}\n`)
+      notify(ctx, msg, "warning")
     }
-    configs.set(ctx.cwd, options)
     return options
   }
 
@@ -863,9 +1006,21 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
   })
 
   pi.on("session_shutdown", (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId()
     piNativeDisable.rules.delete(projectSettingsKey(ctx.cwd))
-    preserveReserves.delete(ctx.sessionManager.getSessionId())
+    preserveReserves.delete(sessionId)
     configs.delete(ctx.cwd)
+    liveEfforts.delete(sessionId)
+    liveToolChoices.delete(sessionId)
+    liveHeaders.delete(sessionId)
+    liveRequestCounts.delete(sessionId)
+    pendingCompactionUi.delete(sessionId)
+    compactionFailureReasons.delete(sessionId)
+    dumpNextLive.delete(sessionId)
+    pendingPostCompactionContext.delete(sessionId)
+    for (let i = recentLivePayloads.length - 1; i >= 0; i -= 1) {
+      if (recentLivePayloads[i]?.sessionId === sessionId) recentLivePayloads.splice(i, 1)
+    }
   })
 
   // Ask-text hashes of summarization requests currently in flight. A
@@ -876,7 +1031,7 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
 
   // Last live payloads, JSON-snapshotted, kept for `debugPayloads` dumps.
   // Snapshotted at capture (not at write) because the request object may be
-  // mutated after the hook fires; capped at two so a long debug session does
+  // mutated after the hook fires; capped at four so a long debug session does
   // not pin megabytes. Written out only when a compaction actually happens.
   const recentLivePayloads: { sessionId: string; payload: unknown }[] = []
   // Sessions whose next live request should be dumped as `live_after`.
@@ -914,171 +1069,166 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
   // per session so no overlapping boundary work can race the same branch.
   const dynamicCompactions = new Map<string, CompactionBranch>()
 
-  type PendingCompactionUi = {
-  branch: CompactionBranch
-  tokens: CompactionTokenBreakdown
-  scope: ReturnType<typeof preserveDeltaScope>
-  compactedRawTokens: number
-  compactedRawCalibratedTokens?: number
-  remainingRawTokens: number
-  tailEstimatedTokens: number
-  unreportedScale: number
-  reportedPrefixTokens?: number
-  contextTokens?: number
-  contextWindow?: number
-  }
-  const pendingCompactionUi = new Map<string, PendingCompactionUi>()
-  const compactionFailureReasons = new Map<string, string>()
+    type PendingCompactionUi = {
+      branch: CompactionBranch
+      tokens: CompactionTokenBreakdown
+      scope: ReturnType<typeof preserveDeltaScope>
+      compactedRawTokens: number
+      compactedRawCalibratedTokens?: number
+      remainingRawTokens: number
+      tailEstimatedTokens: number
+      unreportedScale: number
+      newCheckpointTokens?: number
+      nativeManualPreserve?: boolean
+      reportedPrefixTokens?: number
+      contextTokens?: number
+      contextWindow?: number
+    }
+    const pendingCompactionUi = new Map<string, PendingCompactionUi>()
+    const compactionFailureReasons = new Map<string, string>()
 
-  const takeCompactionReport = (
-    ctx: ExtensionContext,
-    fallbackBranch: CompactionBranch,
-    mode: CompactionReportMode,
-    summary: string,
-    tokensBefore: number,
-  ): CompactionReport | undefined => {
-    const sessionId = ctx.sessionManager.getSessionId()
-    const pending = pendingCompactionUi.get(sessionId)
-    pendingCompactionUi.delete(sessionId)
-    compactionFailureReasons.delete(sessionId)
-    if (!pending) return undefined
+    const takeCompactionReport = (
+      ctx: ExtensionContext,
+      fallbackBranch: CompactionBranch,
+      mode: CompactionReportMode,
+      summary: string,
+      tokensBefore: number,
+    ): CompactionReport | undefined => {
+      const sessionId = ctx.sessionManager.getSessionId()
+      const pending = pendingCompactionUi.get(sessionId)
+      pendingCompactionUi.delete(sessionId)
+      compactionFailureReasons.delete(sessionId)
+      if (!pending) return undefined
 
-    const checkpointMessage = {
-      role: "custom",
-      customType: PRESERVE_DIALOGUE_CHECKPOINT_TYPE,
-      content:
-        "## Tool Context Checkpoint #" +
-        pending.scope.nextCheckpointNumber +
-        "\n\n" +
-        summary,
-      display: false,
-      timestamp: Date.now(),
-    } as AgentMessage
-    const checkpointBaseTokens = estimateMessagesTokens(convertToLlm([checkpointMessage]))
-    const checkpointCalibratedSize = Math.ceil(
-      checkpointBaseTokens * pending.tokens.calibratedScale,
-    )
-    const calibrationRatio = pending.tokens.calibratedScale / pending.tokens.scale
-    const calibrate = (tokens: number): number => Math.ceil(tokens * calibrationRatio)
-    const compactedRawCalibrated =
-      pending.compactedRawCalibratedTokens ?? calibrate(pending.compactedRawTokens)
-    const remainingRawCalibrated = calibrate(pending.remainingRawTokens)
-    const tailEstimatedCalibrated = calibrate(pending.tailEstimatedTokens)
+      const checkpointMessage = pending.nativeManualPreserve
+        ? ({
+            role: "compactionSummary",
+            summary,
+            tokensBefore,
+            timestamp: Date.now(),
+          } as AgentMessage)
+        : ({
+            role: "custom",
+            customType: PRESERVE_DIALOGUE_CHECKPOINT_TYPE,
+            content:
+              "## Tool Context Checkpoint #" + pending.scope.nextCheckpointNumber + "\n\n" + summary,
+            display: false,
+            timestamp: Date.now(),
+          } as AgentMessage)
+      const checkpointBaseTokens = estimateMessagesTokens(convertToLlm([checkpointMessage]))
+      const checkpointCalibratedSize =
+        pending.newCheckpointTokens ??
+        Math.ceil(checkpointBaseTokens * pending.tokens.calibratedScale)
+      const calibrationRatio = pending.tokens.calibratedScale / pending.tokens.scale
+      const calibrate = (tokens: number): number => Math.ceil(tokens * calibrationRatio)
+      const compactedRawCalibrated =
+        pending.compactedRawCalibratedTokens ?? calibrate(pending.compactedRawTokens)
+      const remainingRawCalibrated = calibrate(pending.remainingRawTokens)
+      const tailEstimatedCalibrated = calibrate(pending.tailEstimatedTokens)
 
-    const branchEntries = ctx.sessionManager.getBranch() as SessionEntry[]
-    const historicalStates = preserveDialogueStates(branchEntries).slice(
-      0,
-      pending.tokens.checkpointCount,
-    )
-    const historicalMessages = preservedCheckpointMessages(branchEntries).slice(
-      0,
-      pending.tokens.checkpointCount,
-    )
-    const checkpointItems: CompactionReportCheckpoint[] = historicalStates.map(
-      (state, index) => ({
-        number: state.details?.checkpoint?.number ?? index + 1,
-        tokens:
-          historicalMessages[index] === undefined
-            ? 0
-            : Math.ceil(
-                estimateMessagesTokens(convertToLlm([historicalMessages[index]])) *
-                  pending.tokens.calibratedScale,
-              ),
-        isNew: false,
-      }),
-    )
-    checkpointItems.push({
-      number: pending.scope.nextCheckpointNumber,
-      tokens: checkpointCalibratedSize,
-      isNew: true,
-    })
+      const branchEntries = ctx.sessionManager.getBranch() as SessionEntry[]
+      const checkpointItems: CompactionReportCheckpoint[] = historicalCheckpointItems(
+        branchEntries,
+        pending.tokens.checkpointCount,
+        pending.tokens.calibratedScale,
+      )
+      checkpointItems.push({
+        number: pending.scope.nextCheckpointNumber,
+        tokens: checkpointCalibratedSize,
+        isNew: true,
+      })
 
-    const projectionMessages = ctx.sessionManager.buildSessionProjection().messages as AgentMessage[]
-    const providerMessages = convertToLlm(projectionMessages)
-    const systemPromptBaseTokens = estimateMessagesTokens(
-      providerMessages.filter((message) => message.role === "system"),
-    )
-    const systemPromptTokens = Math.ceil(
-      systemPromptBaseTokens * pending.tokens.calibratedScale,
-    )
-    const lastLive = [...recentLivePayloads]
-      .reverse()
-      .find((entry) => entry.sessionId === sessionId)
-    const lastLivePayload = (lastLive?.payload ?? {}) as { tools?: unknown }
-    const toolDeclarations = Array.isArray(lastLivePayload.tools)
-      ? lastLivePayload.tools
-      : activeToolDeclarations(pi.getAllTools(), pi.getActiveTools())
-    const toolDeclarationBaseTokens = estimateMessagesTokens(toolDeclarations)
-    const toolDeclarationTokens = Math.ceil(
-      toolDeclarationBaseTokens * pending.tokens.calibratedScale,
-    )
-    const otherProviderOverhead = calibrate(
-      Math.max(
+      const projectionMessages = ctx.sessionManager.buildSessionProjection().messages as AgentMessage[]
+      const providerMessages = convertToLlm(projectionMessages)
+      const systemPromptBaseTokens = estimateMessagesTokens(
+        providerMessages.filter((message) => message.role === "system"),
+      )
+      const systemPromptTokens = Math.ceil(
+        systemPromptBaseTokens * pending.tokens.calibratedScale,
+      )
+      const lastLive = [...recentLivePayloads]
+        .reverse()
+        .find((entry) => entry.sessionId === sessionId)
+      const lastLivePayload = (lastLive?.payload ?? {}) as { tools?: unknown }
+      const toolDeclarations = Array.isArray(lastLivePayload.tools)
+        ? lastLivePayload.tools
+        : activeToolDeclarations(pi.getAllTools(), pi.getActiveTools())
+      const toolDeclarationBaseTokens = estimateMessagesTokens(toolDeclarations)
+      const toolDeclarationTokens = Math.ceil(
+        toolDeclarationBaseTokens * pending.tokens.calibratedScale,
+      )
+      const nonSystemCalibrated = calibrate(pending.tokens.nonSystemTotal)
+      const otherProviderOverhead = Math.max(
         0,
-        tokensBefore -
-          pending.tokens.nonSystemTotal -
-          Math.ceil(systemPromptBaseTokens * pending.tokens.scale) -
-          Math.ceil(toolDeclarationBaseTokens * pending.tokens.scale),
-      ),
-    )
-    const structuralAfter =
-      calibrate(pending.tokens.preserved) +
-      checkpointCalibratedSize +
-      remainingRawCalibrated +
-      systemPromptTokens +
-      toolDeclarationTokens +
-      otherProviderOverhead
-    const anchoredAfter =
-      pending.reportedPrefixTokens === undefined
-        ? undefined
-        : Math.max(0, pending.reportedPrefixTokens - compactedRawCalibrated) +
-          checkpointCalibratedSize +
-          tailEstimatedCalibrated
-    const afterEstimated =
-      anchoredAfter === undefined ? structuralAfter : Math.max(structuralAfter, anchoredAfter)
+        tokensBefore - nonSystemCalibrated - systemPromptTokens - toolDeclarationTokens,
+      )
+      const dialogueTotal = calibrate(pending.tokens.preservedDialogue)
+      const dialogueUser = Math.min(dialogueTotal, calibrate(pending.tokens.preservedUserMessages))
+      const dialogueAssistant = Math.max(0, dialogueTotal - dialogueUser)
+      const checkpointsTotal = checkpointItems.reduce((sum, checkpoint) => sum + checkpoint.tokens, 0)
+      const structuralAfter =
+        dialogueTotal +
+        checkpointsTotal +
+        remainingRawCalibrated +
+        systemPromptTokens +
+        toolDeclarationTokens +
+        otherProviderOverhead
+      const anchoredAfter =
+        pending.reportedPrefixTokens === undefined
+          ? undefined
+          : Math.max(0, pending.reportedPrefixTokens - compactedRawCalibrated) +
+            checkpointCalibratedSize +
+            tailEstimatedCalibrated
+      const afterEstimated =
+        anchoredAfter === undefined ? structuralAfter : Math.max(structuralAfter, anchoredAfter)
 
-    const rawTotalCalibrated = calibrate(pending.tokens.newRawCompactable)
-    const compactedRatio =
-      rawTotalCalibrated > 0 ? Math.min(1, compactedRawCalibrated / rawTotalCalibrated) : 0
-    let unclassified = compactedRawCalibrated
-    const apportioned = (tokens: number): number => {
-      const value = Math.min(unclassified, Math.ceil(calibrate(tokens) * compactedRatio))
-      unclassified -= value
-      return value
-    }
-    const toolResults = apportioned(pending.tokens.rawToolResults)
-    const toolCalls = apportioned(pending.tokens.rawToolCalls)
-    const reasoning = apportioned(pending.tokens.rawReasoning)
+      const rawTotalCalibrated = calibrate(pending.tokens.newRawCompactable)
+      const compactedRatio =
+        rawTotalCalibrated > 0 ? Math.min(1, compactedRawCalibrated / rawTotalCalibrated) : 0
+      let unclassified = compactedRawCalibrated
+      const apportioned = (tokens: number): number => {
+        const value = Math.min(unclassified, Math.ceil(calibrate(tokens) * compactedRatio))
+        unclassified -= value
+        return value
+      }
+      const toolResults = apportioned(pending.tokens.rawToolResults)
+      const toolCalls = apportioned(pending.tokens.rawToolCalls)
+      const reasoning = apportioned(pending.tokens.rawReasoning)
 
-    const base: CompactionReportBase = {
-      version: 1,
-      trigger: pending.branch ?? fallbackBranch,
-      checkpointNumber: pending.scope.nextCheckpointNumber,
-      context: { before: tokensBefore, afterEstimated, rawTailKept: remainingRawCalibrated },
-      compacted: {
-        total: compactedRawCalibrated,
-        toolCalls,
-        toolResults,
-        reasoning,
-        other: unclassified,
-      },
-      checkpoints: {
-        total: checkpointItems.reduce((sum, checkpoint) => sum + checkpoint.tokens, 0),
-        items: checkpointItems,
-      },
-      baseContext: {
-        systemPrompt: systemPromptTokens,
-        toolDeclarations: toolDeclarationTokens,
-        otherProviderOverhead,
-      },
-      compression:
-        checkpointCalibratedSize > 0 ? compactedRawCalibrated / checkpointCalibratedSize : null,
-      coveredUserMessages: [...pending.scope.coveredUserMessages],
+      const base: CompactionReportBase = {
+        version: 1,
+        trigger: pending.branch ?? fallbackBranch,
+        checkpointNumber: pending.scope.nextCheckpointNumber,
+        context: { before: tokensBefore, afterEstimated, rawTailKept: remainingRawCalibrated },
+        compacted: {
+          total: compactedRawCalibrated,
+          toolCalls,
+          toolResults,
+          reasoning,
+          other: unclassified,
+        },
+        dialogue: {
+          total: dialogueTotal,
+          user: dialogueUser,
+          assistant: dialogueAssistant,
+        },
+        checkpoints: {
+          total: checkpointsTotal,
+          items: checkpointItems,
+        },
+        baseContext: {
+          systemPrompt: systemPromptTokens,
+          toolDeclarations: toolDeclarationTokens,
+          otherProviderOverhead,
+        },
+        compression:
+          checkpointCalibratedSize > 0 ? compactedRawCalibrated / checkpointCalibratedSize : null,
+        coveredUserMessages: [...pending.scope.coveredUserMessages],
+      }
+      return mode === "standalone"
+        ? { ...base, mode, summary }
+        : { ...base, mode }
     }
-    return mode === "standalone"
-      ? { ...base, mode, summary }
-      : { ...base, mode }
-  }
 
   const reportCompactionFailure = (
     ctx: ExtensionContext,
@@ -1177,13 +1327,8 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
       const triggeringBatchEstimatedTokens = Math.ceil(
       estimateMessagesTokens(triggeringBatchMessages) * unreportedScale,
       )
-      const triggeringRawTailAgentMessages = triggeringBatchAgentMessages.filter(
-      (message) =>
-      message.role === "toolResult" ||
-      (message.role === "assistant" && !isPreservedAssistantReply(message)),
-      )
       const triggeringBatchRawEstimatedTokens = Math.ceil(
-      estimateMessagesTokens(convertToLlm(triggeringRawTailAgentMessages)) * unreportedScale,
+        estimateMessagesTokens(rawTechnicalParts(triggeringBatchAgentMessages)) * unreportedScale,
       )
       const providerMessage = event.message as AssistantMessage
       const reportedPrefixTokens = promptTokensOf(providerMessage)
@@ -1221,10 +1366,10 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
       // physical window; a settled tool-free turn needs no special action.
       if (scope.rawEntryCount === 0) {
       log.record("reserve_threshold_no_older_raw_state", {
-      sessionId,
-      contextTokens: usage.tokens,
-      contextWindow: usage.contextWindow,
-      triggeringBatchEstimatedTokens,
+        sessionId,
+        contextTokens: usage.tokens,
+        contextWindow,
+        triggeringBatchEstimatedTokens,
       })
       if (event.continue && currentContextTokens >= contextWindow) {
       notify(
@@ -1241,7 +1386,7 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
       log.both("reserve threshold reached at turn boundary", {
         sessionId,
         contextTokens: usage.tokens,
-        contextWindow: usage.contextWindow,
+        contextWindow,
         reserveTokens,
         thresholdTokens,
         triggeringBatchEstimatedTokens,
@@ -1495,56 +1640,102 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
       })
       return { cancel: true }
     }
-    if (options.preserveDialogue === true) {
-      const branch: CompactionBranch =
-        dynamicCompactions.get(sessionId) ?? (nativeManualPreserve ? "manual" : "reserve threshold")
-      try {
-        const tokens = compactionMessageTokens(ctx, event.branchEntries as SessionEntry[])
-        const scope = preserveDeltaScope(
-          event.branchEntries as SessionEntry[],
-          preserveEvent.preserveTailStartEntryId,
-        )
-        if (nativeManualPreserve && scope.rawEntryCount === 0) {
-          log.record("manual_compaction_no_raw_state", {
-            sessionId,
-            tokensBefore: event.preparation.tokensBefore,
-          })
-          notify(ctx, "[cache-compact] manual\nnothing technical to compact", "info")
-          return { cancel: true }
+        if (options.preserveDialogue === true) {
+          const branch: CompactionBranch =
+            dynamicCompactions.get(sessionId) ?? (nativeManualPreserve ? "manual" : "reserve threshold")
+          try {
+            const lastLiveForNotice = [...recentLivePayloads]
+              .reverse()
+              .find((entry) => entry.sessionId === sessionId)
+            const lastLiveNoticePayload = (lastLiveForNotice?.payload ?? {}) as { tools?: unknown }
+            const noticeToolDeclarations = Array.isArray(lastLiveNoticePayload.tools)
+              ? lastLiveNoticePayload.tools
+              : activeToolDeclarations(pi.getAllTools(), pi.getActiveTools())
+            const tokens = compactionMessageTokens(
+              ctx,
+              event.branchEntries as SessionEntry[],
+              noticeToolDeclarations,
+            )
+            const scope = preserveDeltaScope(
+              event.branchEntries as SessionEntry[],
+              preserveEvent.preserveTailStartEntryId,
+            )
+            if (nativeManualPreserve && scope.rawEntryCount === 0) {
+              log.record("manual_compaction_no_raw_state", {
+                sessionId,
+                tokensBefore: event.preparation.tokensBefore,
+              })
+              notify(ctx, "[cache-compact] manual\nnothing technical to compact", "info")
+              return { cancel: true }
+            }
+            const remainingRawTokens = preserveEvent.preserveTailRawEstimatedTokens ?? 0
+            const compactedRawTokens = Math.max(0, tokens.newRawCompactable - remainingRawTokens)
+            const usage = ctx.getContextUsage()
+            const contextTokens =
+              usage?.tokens === null || usage === undefined ? undefined : usage.tokens
+            pendingCompactionUi.set(sessionId, {
+              branch,
+              tokens,
+              scope,
+              compactedRawTokens,
+              remainingRawTokens,
+              tailEstimatedTokens: preserveEvent.preserveTailEstimatedTokens ?? 0,
+              unreportedScale: Math.max(1, tokens.scale),
+              nativeManualPreserve,
+              ...(preserveEvent.preservePrefixTokens === undefined
+                ? {}
+                : { reportedPrefixTokens: preserveEvent.preservePrefixTokens }),
+              ...(contextTokens === undefined ? {} : { contextTokens }),
+              ...(usage === undefined ? {} : { contextWindow: usage.contextWindow }),
+            })
+            const calibrationRatio = tokens.calibratedScale / tokens.scale
+            const calibrate = (value: number): number => Math.ceil(value * calibrationRatio)
+            const projectionMessages = ctx.sessionManager.buildSessionProjection()
+              .messages as AgentMessage[]
+            const systemPromptCalibrated = Math.ceil(
+              estimateMessagesTokens(
+                convertToLlm(projectionMessages).filter((message) => message.role === "system"),
+              ) * tokens.calibratedScale,
+            )
+            const toolDeclarationsCalibrated = Math.ceil(
+              estimateMessagesTokens(noticeToolDeclarations) * tokens.calibratedScale,
+            )
+            const overheadCalibrated =
+              contextTokens === undefined
+                ? 0
+                : Math.max(
+                    0,
+                    contextTokens -
+                      calibrate(tokens.nonSystemTotal) -
+                      systemPromptCalibrated -
+                      toolDeclarationsCalibrated,
+                  )
+            const baseCalibrated =
+              systemPromptCalibrated + toolDeclarationsCalibrated + overheadCalibrated
+            const dialogueCalibrated = calibrate(tokens.preservedDialogue)
+            const checkpointsCalibrated = historicalCheckpointItems(
+              event.branchEntries as SessionEntry[],
+              tokens.checkpointCount,
+              tokens.calibratedScale,
+            ).reduce((sum, item) => sum + item.tokens, 0)
+            const toCompactCalibrated = calibrate(compactedRawTokens)
+            const tailCalibrated = calibrate(remainingRawTokens)
+            const label = branch === "manual" ? "manual compaction" : "auto compaction"
+            const context =
+              contextTokens === undefined || usage === undefined
+                ? ""
+                : ` · context ${formatReportTokens(contextTokens)} / ${formatReportTokens(usage.contextWindow)} tok`
+            const tailPart = tailCalibrated > 0 ? ` | tail ~${formatReportTokens(tailCalibrated)}` : ""
+            notify(
+              ctx,
+              `[cache-compact] ${label}${context}\nbase ~${formatReportTokens(baseCalibrated)} | dialogue ~${formatReportTokens(dialogueCalibrated)} | checkpoints (${tokens.checkpointCount}) ~${formatReportTokens(checkpointsCalibrated)} | to compact ~${formatReportTokens(toCompactCalibrated)}${tailPart}`,
+              event.reason === "overflow" ? "warning" : "info",
+            )
+          } catch {
+            pendingCompactionUi.delete(sessionId)
+            notify(ctx, `[cache-compact] ${branch}`, event.reason === "overflow" ? "warning" : "info")
+          }
         }
-        const remainingRawTokens = preserveEvent.preserveTailRawEstimatedTokens ?? 0
-        const compactedRawTokens = Math.max(0, tokens.newRawCompactable - remainingRawTokens)
-        const usage = ctx.getContextUsage()
-        const contextTokens =
-          usage?.tokens === null || usage === undefined ? undefined : usage.tokens
-        pendingCompactionUi.set(sessionId, {
-        branch,
-        tokens,
-        scope,
-        compactedRawTokens,
-        remainingRawTokens,
-        tailEstimatedTokens: preserveEvent.preserveTailEstimatedTokens ?? 0,
-        unreportedScale: Math.max(1, tokens.scale),
-        ...(preserveEvent.preservePrefixTokens === undefined
-        ? {}
-        : { reportedPrefixTokens: preserveEvent.preservePrefixTokens }),
-        ...(contextTokens === undefined ? {} : { contextTokens }),
-        ...(usage === undefined ? {} : { contextWindow: usage.contextWindow }),
-        })
-        const context =
-          contextTokens === undefined || usage === undefined
-            ? ""
-            : ` | context ${contextTokens}/${usage.contextWindow} tok`
-        notify(
-          ctx,
-          `[cache-compact] ${branch}\npreserved dialogue: ${tokens.preservedDialogue} tok | historical checkpoints: ${tokens.historicalCheckpoints} tok (${tokens.checkpointCount}) | new raw compactable: ${tokens.newRawCompactable} tok${context}`,
-          event.reason === "overflow" ? "warning" : "info",
-        )
-      } catch {
-        pendingCompactionUi.delete(sessionId)
-        notify(ctx, `[cache-compact] ${branch}`, event.reason === "overflow" ? "warning" : "info")
-      }
-    }
     if (options.debug === true && options.debugFile && options.debugPayloads === true) {
       dumpNextLive.add(sessionId)
     }
@@ -1905,34 +2096,38 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
           // Keep the same request shape/cache prefix and append a concrete text-only nudge.
           ask: `${basePlan.ask}\n\nReminder: reply with the summary text itself. Do not call any tools, do not write tool-call syntax, do not leave the summary in your reasoning, and do not end your turn before writing it — start with the summary's first heading.`,
         }
-        const retryStartedAt = Date.now()
-        try {
-          response = await generateSummary(
-            pi,
-            ctx,
-            event,
-            options,
-            summarizer,
-            reasoningEffort,
-            toolChoiceFor(retryPlan, true),
-            retryPlan,
-            recordSummaryPayload,
-            requestHeaders,
-          )
-          rejection = summaryResponseRejection(response)
-          log.record("summary_retry", {
-            sessionId,
-            durationMs: Date.now() - retryStartedAt,
-            stopReason: response.stopReason,
-            blocks: describeContent(response.content, options.debugPayloads === true),
-            cacheRead: response.usage.cacheRead,
-            reason: rejection,
-          })
-        } catch (error) {
-          log.record("summary_retry", { sessionId, error: String(error) })
-          rejection = String(error)
+          const retryAskHash = shortHash(retryPlan.ask)
+          pendingAskHashes.add(retryAskHash)
+          const retryStartedAt = Date.now()
+          try {
+            response = await generateSummary(
+              pi,
+              ctx,
+              event,
+              options,
+              summarizer,
+              reasoningEffort,
+              toolChoiceFor(retryPlan, true),
+              retryPlan,
+              recordSummaryPayload,
+              requestHeaders,
+            )
+            rejection = summaryResponseRejection(response)
+            log.record("summary_retry", {
+              sessionId,
+              durationMs: Date.now() - retryStartedAt,
+              stopReason: response.stopReason,
+              blocks: describeContent(response.content, options.debugPayloads === true),
+              cacheRead: response.usage.cacheRead,
+              reason: rejection,
+            })
+          } catch (error) {
+            log.record("summary_retry", { sessionId, error: String(error) })
+            rejection = String(error)
+          } finally {
+            pendingAskHashes.delete(retryAskHash)
+          }
         }
-      }
       await retryUnusableSummary(plan)
 
       // Any cache-friendly summary that exhausts its own output budget gets one
@@ -2016,134 +2211,158 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
         options.preserveDialogue === true
           ? computeFileListsFromMessages(preserveDeltaAgent)
           : computeFileLists(event.preparation.fileOps)
-      const summary =
-        extractSummaryText(response.content) + formatFileOperations(readFiles, modifiedFiles)
-      const details: CacheCompactDetails = {
-        readFiles,
-        modifiedFiles,
-        ...(options.preserveDialogue === true
-          ? { cacheCompact: PRESERVE_DIALOGUE_MARKER }
-          : undefined),
-      }
-      // Cache usage remains available in summary_result diagnostics below.
+          const rawSummaryText = extractSummaryText(response.content)
+          const fileOpsAppendix = formatFileOperations(readFiles, modifiedFiles)
+          const summary = rawSummaryText + fileOpsAppendix
+          const details: CacheCompactDetails = {
+            readFiles,
+            modifiedFiles,
+            ...(options.preserveDialogue === true
+              ? { cacheCompact: PRESERVE_DIALOGUE_MARKER }
+              : undefined),
+          }
+          // Cache usage remains available in summary_result diagnostics below.
 
-      if (options.preserveDialogue === true) {
-      const rawTailStartEntryId = preserveTailStartEntryId
-      const scope = preserveScope ?? preserveDeltaScope(branchEntries, rawTailStartEntryId)
-      details.checkpoint = {
-      summary,
-      tokensBefore: event.preparation.tokensBefore,
-      number: scope.nextCheckpointNumber,
-      coveredUserMessages: scope.coveredUserMessages,
-      ...(rawTailStartEntryId ? { rawTailStartEntryId } : {}),
-      }
-        const tokens = compactionMessageTokens(ctx, branchEntries)
-        const preview = nativeManualPreserve
-          ? preservedContextMessages([
-              ...branchEntries,
-              {
-                type: "compaction",
-                id: "__cache_compact_manual_preview__",
-                parentId: null,
-                timestamp: new Date().toISOString(),
-                summary,
-          firstKeptEntryId: manualFirstKeptEntryId,
-                tokensBefore: event.preparation.tokensBefore,
-                details,
-              } as SessionEntry,
-            ])
-          : previewPreservedContextAfterCheckpoint({
-              branchEntries,
+          if (options.preserveDialogue === true) {
+            const rawTailStartEntryId = preserveTailStartEntryId
+            const scope = preserveScope ?? preserveDeltaScope(branchEntries, rawTailStartEntryId)
+            const lastLive = [...recentLivePayloads]
+              .reverse()
+              .find((entry) => entry.sessionId === sessionId)
+            const lastLiveRecord = (lastLive?.payload ?? {}) as { tools?: unknown }
+            const toolDeclarations = Array.isArray(lastLiveRecord.tools)
+              ? lastLiveRecord.tools
+              : activeToolDeclarations(pi.getAllTools(), pi.getActiveTools())
+            const tokens = compactionMessageTokens(ctx, branchEntries, toolDeclarations)
+            const modelSummaryOutputTokens = summaryOutputTokensOf(response.usage, rawSummaryText)
+            const checkpointWrapperText =
+              (nativeManualPreserve
+                ? ""
+                : "## Tool Context Checkpoint #" + scope.nextCheckpointNumber + "\n\n") + fileOpsAppendix
+            const wrapperCalibratedTokens =
+              checkpointWrapperText.length > 0
+                ? Math.ceil(estimateMessagesTokens([checkpointWrapperText]) * Math.min(1, tokens.calibratedScale))
+                : 0
+            const summaryOutputTokens =
+              modelSummaryOutputTokens !== undefined
+                ? modelSummaryOutputTokens + wrapperCalibratedTokens
+                : undefined
+            details.checkpoint = {
               summary,
               tokensBefore: event.preparation.tokensBefore,
-              details,
-              ...(rawTailStartEntryId ? { rawTailStartEntryId } : undefined),
-            })
-        const rawTailAlreadyInBranch =
-          rawTailStartEntryId !== undefined &&
-          branchEntries.some((entry) => "id" in entry && entry.id === rawTailStartEntryId)
-        const pendingRawTail = rawTailAlreadyInBranch
-          ? []
-          : (preserveEvent.preserveTailAgentMessages ?? [])
-        let systemCount = 0
-        while (effectiveAgent[systemCount]?.role === "system") systemCount += 1
-        const afterAgent = [...effectiveAgent.slice(0, systemCount), ...preview, ...pendingRawTail]
-        const afterMessages = convertToLlm(afterAgent)
-        const estimatedAfterMessages = Math.ceil(estimateMessagesTokens(afterMessages) * tokens.scale)
-        const unreportedScale = Math.max(1, tokens.scale)
-        const checkpointMessage = nativeManualPreserve
-          ? ({
-              role: "compactionSummary",
-              summary,
-              tokensBefore: event.preparation.tokensBefore,
-              timestamp: Date.now(),
-            } as AgentMessage)
-          : ({
-              role: "custom",
-              customType: PRESERVE_DIALOGUE_CHECKPOINT_TYPE,
-              content: "## Tool Context Checkpoint #" + scope.nextCheckpointNumber + "\n\n" + summary,
-              display: false,
-              timestamp: Date.now(),
-            } as AgentMessage)
-        const checkpointBaseTokens = estimateMessagesTokens(convertToLlm([checkpointMessage]))
-        const newCheckpointTokens = Math.ceil(checkpointBaseTokens * unreportedScale)
-        const newCheckpointCalibratedTokens = Math.ceil(
-          checkpointBaseTokens * tokens.calibratedScale,
-        )
-        const compactedRawAgent = preserveDeltaAgent.filter(
-          (message) =>
-            message.role === "toolResult" ||
-            (message.role === "assistant" && !isPreservedAssistantReply(message)),
-        )
-        const compactedRawBaseTokens = estimateMessagesTokens(convertToLlm(compactedRawAgent))
-        const compactedRawEstimate = Math.ceil(compactedRawBaseTokens * tokens.scale)
-        const compactedRawCalibratedEstimate = Math.ceil(
-          compactedRawBaseTokens * tokens.calibratedScale,
-        )
-        const compactedRaw =
-          preserveDeltaAgent.length === 0 && tokens.newRawCompactable > 0
-            ? Math.max(
-                0,
-                tokens.newRawCompactable - (preserveEvent.preserveTailRawEstimatedTokens ?? 0),
-              )
-            : compactedRawEstimate
-        const compactedRawCalibrated =
-          preserveDeltaAgent.length === 0 && compactedRaw > 0
-            ? Math.ceil(compactedRaw * (tokens.calibratedScale / tokens.scale))
-            : compactedRawCalibratedEstimate
-        const remainingRawCompactable = Math.max(0, tokens.newRawCompactable - compactedRaw)
-        const pendingUi = pendingCompactionUi.get(sessionId)
-        if (pendingUi) {
-          pendingUi.scope = scope
-          pendingUi.compactedRawTokens = compactedRaw
-          pendingUi.compactedRawCalibratedTokens = compactedRawCalibrated
-          pendingUi.remainingRawTokens = remainingRawCompactable
-        }
-        const checkpointHashes = preserveDialogueStates(branchEntries).map((state, index) => ({
-          number: state.details?.checkpoint?.number ?? index + 1,
-          entryId: "id" in state.entry ? state.entry.id : undefined,
-          hash: shortHash(state.summary),
-        }))
-        const beforeStructural = convertToLlm(effectiveAgent)
-        const beforeRolling = rollingMessageHashes(beforeStructural)
-        const afterRolling = rollingMessageHashes(afterMessages)
-        const stablePrefixMessages = sharedPrefixLength(beforeRolling, afterRolling)
-        const stablePrefixTokens = Math.ceil(
-          estimateMessagesTokens(afterMessages.slice(0, stablePrefixMessages)) * tokens.scale,
-        )
-        const firstDivergenceMessage =
-          stablePrefixMessages < Math.min(beforeRolling.length, afterRolling.length)
-            ? stablePrefixMessages
-            : null
-        const divergenceBefore =
-          firstDivergenceMessage === null ? undefined : beforeStructural[firstDivergenceMessage]
-        const divergenceAfter =
-          firstDivergenceMessage === null ? undefined : afterMessages[firstDivergenceMessage]
-        const lastLive = [...recentLivePayloads]
-          .reverse()
-          .find((entry) => entry.sessionId === sessionId)
-        const lastLiveRecord = (lastLive?.payload ?? {}) as { tools?: unknown }
-        const toolDeclarations = Array.isArray(lastLiveRecord.tools) ? lastLiveRecord.tools : []
+              number: scope.nextCheckpointNumber,
+              coveredUserMessages: scope.coveredUserMessages,
+              ...(rawTailStartEntryId ? { rawTailStartEntryId } : {}),
+              ...(summaryOutputTokens !== undefined ? { outputTokens: summaryOutputTokens } : {}),
+            }
+            const preview = nativeManualPreserve
+              ? preservedContextMessages([
+                  ...branchEntries,
+                  {
+                    type: "compaction",
+                    id: "__cache_compact_manual_preview__",
+                    parentId: null,
+                    timestamp: new Date().toISOString(),
+                    summary,
+                    firstKeptEntryId: manualFirstKeptEntryId,
+                    tokensBefore: event.preparation.tokensBefore,
+                    details,
+                  } as SessionEntry,
+                ])
+              : previewPreservedContextAfterCheckpoint({
+                  branchEntries,
+                  summary,
+                  tokensBefore: event.preparation.tokensBefore,
+                  details,
+                  ...(rawTailStartEntryId ? { rawTailStartEntryId } : undefined),
+                })
+            const triggeringTailEntryId = preserveEvent.preserveTailStartEntryId ?? rawTailStartEntryId
+            const triggeringTailAlreadyInBranch =
+              triggeringTailEntryId !== undefined &&
+              branchEntries.some((entry) => "id" in entry && entry.id === triggeringTailEntryId)
+            const pendingRawTail = triggeringTailAlreadyInBranch
+              ? []
+              : (preserveEvent.preserveTailAgentMessages ?? [])
+            let systemCount = 0
+            while (effectiveAgent[systemCount]?.role === "system") systemCount += 1
+            const afterAgent = [...effectiveAgent.slice(0, systemCount), ...preview, ...pendingRawTail]
+            const afterMessages = convertToLlm(afterAgent)
+            const estimatedAfterMessages = Math.ceil(estimateMessagesTokens(afterMessages) * tokens.scale)
+            const unreportedScale = Math.max(1, tokens.scale)
+            const checkpointMessage = nativeManualPreserve
+              ? ({
+                  role: "compactionSummary",
+                  summary,
+                  tokensBefore: event.preparation.tokensBefore,
+                  timestamp: Date.now(),
+                } as AgentMessage)
+              : ({
+                  role: "custom",
+                  customType: PRESERVE_DIALOGUE_CHECKPOINT_TYPE,
+                  content: "## Tool Context Checkpoint #" + scope.nextCheckpointNumber + "\n\n" + summary,
+                  display: false,
+                  timestamp: Date.now(),
+                } as AgentMessage)
+            const checkpointBaseTokens = estimateMessagesTokens(convertToLlm([checkpointMessage]))
+            const newCheckpointTokens = Math.ceil(checkpointBaseTokens * unreportedScale)
+            const newCheckpointCalibratedTokens =
+              summaryOutputTokens ?? Math.ceil(checkpointBaseTokens * tokens.calibratedScale)
+            const compactedRawParts = rawTechnicalParts(preserveDeltaAgent)
+            const compactedRawBaseTokens = estimateMessagesTokens(compactedRawParts)
+            const compactedRawEstimate = Math.ceil(compactedRawBaseTokens * tokens.scale)
+            const compactedRawCalibratedEstimate = Math.ceil(
+              compactedRawBaseTokens * tokens.calibratedScale,
+            )
+            const compactedRaw =
+              preserveDeltaAgent.length === 0 && tokens.newRawCompactable > 0
+                ? Math.max(
+                    0,
+                    tokens.newRawCompactable - (preserveEvent.preserveTailRawEstimatedTokens ?? 0),
+                  )
+                : compactedRawEstimate
+            const compactedRawCalibrated =
+              preserveDeltaAgent.length === 0 && compactedRaw > 0
+                ? Math.ceil(compactedRaw * (tokens.calibratedScale / tokens.scale))
+                : compactedRawCalibratedEstimate
+            const remainingRawAgent = rawTailStartEntryId
+              ? [
+                  ...preserveDialogueRawTailMessages(branchEntries, rawTailStartEntryId),
+                  ...pendingRawTail,
+                ]
+              : []
+            const remainingRawCompactable = Math.ceil(
+              estimateMessagesTokens(rawTechnicalParts(remainingRawAgent)) * tokens.scale,
+            )
+            const pendingUi = pendingCompactionUi.get(sessionId)
+            if (pendingUi) {
+              pendingUi.scope = scope
+              pendingUi.tokens = tokens
+              pendingUi.compactedRawTokens = compactedRaw
+              pendingUi.compactedRawCalibratedTokens = compactedRawCalibrated
+              pendingUi.remainingRawTokens = remainingRawCompactable
+              pendingUi.newCheckpointTokens = newCheckpointCalibratedTokens
+              pendingUi.nativeManualPreserve = nativeManualPreserve
+            }
+            const checkpointHashes = preserveDialogueStates(branchEntries).map((state, index) => ({
+              number: state.details?.checkpoint?.number ?? index + 1,
+              entryId: "id" in state.entry ? state.entry.id : undefined,
+              hash: shortHash(state.summary),
+            }))
+            const beforeStructural = convertToLlm(effectiveAgent)
+            const beforeRolling = rollingMessageHashes(beforeStructural)
+            const afterRolling = rollingMessageHashes(afterMessages)
+            const stablePrefixMessages = sharedPrefixLength(beforeRolling, afterRolling)
+            const stablePrefixTokens = Math.ceil(
+              estimateMessagesTokens(afterMessages.slice(0, stablePrefixMessages)) * tokens.scale,
+            )
+            const firstDivergenceMessage =
+              stablePrefixMessages < Math.min(beforeRolling.length, afterRolling.length)
+                ? stablePrefixMessages
+                : null
+            const divergenceBefore =
+              firstDivergenceMessage === null ? undefined : beforeStructural[firstDivergenceMessage]
+            const divergenceAfter =
+              firstDivergenceMessage === null ? undefined : afterMessages[firstDivergenceMessage]
         const systemPromptTokens = Math.ceil(
           estimateMessagesTokens(beforeStructural.filter((message) => message.role === "system")) *
             tokens.scale,
@@ -2151,10 +2370,19 @@ const optionsFor = (ctx: ExtensionContext): CacheCompactOptions => {
         const toolDeclarationTokens = Math.ceil(
           estimateMessagesTokens(toolDeclarations) * tokens.scale,
         )
-        const providerOverhead = Math.max(0, event.preparation.tokensBefore - tokens.nonSystemTotal)
+        const calibrationRatioForOverhead = tokens.calibratedScale / tokens.scale
+        const providerOverhead = Math.max(
+          0,
+          event.preparation.tokensBefore - Math.ceil(tokens.nonSystemTotal * calibrationRatioForOverhead),
+        )
         const otherProviderOverhead = Math.max(
           0,
-          providerOverhead - systemPromptTokens - toolDeclarationTokens,
+          providerOverhead -
+            Math.ceil(
+              estimateMessagesTokens(beforeStructural.filter((message) => message.role === "system")) *
+                tokens.calibratedScale,
+            ) -
+            Math.ceil(estimateMessagesTokens(toolDeclarations) * tokens.calibratedScale),
         )
         const estimatedAfterStructural = estimatedAfterMessages + toolDeclarationTokens
         const estimatedAfterAnchored =

@@ -89,43 +89,38 @@ After recovery, the certifications inspect actual provider payloads. They verify
 
 ## Compaction UI
 
+Before starting a preserve compaction, the extension shows a compact 2-line calibrated status notification (`base`, `dialogue`, `checkpoints`, `to compact`, and `tail` when present) alongside the current context usage.
+
 Every successful preserve compaction persists a typed `cache-compact-report-v1` session entry that is UI-only and never enters model context. Persistent reports always render their full body; they do not collapse with Pi's global expanded-output flag.
 
-Automatic compaction uses a standalone report: full token accounting plus the new checkpoint summary.
+Automatic compaction uses a standalone report: a balanced token breakdown (what was compacted and what remains in context after compaction) plus the new checkpoint summary.
 
 ```text
 [cache-compact]
 
-44,807 → ~15,693 tok
-compacted: ~29,319 tok
-raw tail kept: ~8,754 tok
-compression: 178.8x
+auto #4 · 249,504 → ~49,400 tok (-80.2%)
 
-checkpoints total: ~164 tok
- checkpoint #1: ~164 tok (new)
+compacted: ~201,000 tok → checkpoint #4 (~909 tok, 221.1x)
+  tool results: ~148,000 | tool calls: ~45,000 | reasoning: ~8,000
+  covered user messages: 6, 8
 
-compacted content:
- tool calls: ~1,341 tok
- tool results: ~24,633 tok
- reasoning: ~3,345 tok
-
-base context:
- system prompt: ~5,655 tok
- tool declarations: ~1,093 tok
-
-covered user messages: 1
+context after (~49,400 tok):
+  base: ~8,500 tok (system ~7,200, tools ~1,300)
+  dialogue: ~33,700 tok (user ~26,100, assistant ~7,600)
+  checkpoints (4): ~5,300 tok
+    #1: ~1,400 | #2: ~1,400 | #3: ~1,600 | #4: ~909 (new)
+  raw tail kept: ~1,900 tok
 
 tools/results summary:
 
 ## Tool Context
-### User message 1
+### User message 6
 ...
 ```
 
 Manual `/compact` keeps Pi's native `[compaction]` card as the summary owner and persists a supplemental cache-compact report containing statistics only. This avoids displaying the summary twice while still keeping the complete accounting visible after TUI rebuild/reload.
 
-`context before` is Pi's current context usage at the boundary; it can include locally estimated newly appended tail state, so it is not always an exact provider token count. `context after` and every token count in the displayed breakdown use the same provider-calibrated scale. `raw tail kept` is the calibrated technical state deliberately retained after the checkpoint and is shown directly after `compacted`. The UI takes the larger of its calibrated structural and reported-prefix-anchored after estimates; conservative UTF-8 bytes/3 accounting remains internal for fit/safety decisions and structured debug audits.
-
+`context before` is Pi's current context usage at the boundary; it can include locally estimated newly appended tail state, so it is not always an exact provider token count. Non-prompt transport metadata (`usage`, `cost`, `api`, `provider`, `model`, `stopReason`, `timestamp`, `toolResult.details`) and opaque encrypted reasoning signatures (`thinkingSignature`) are excluded before byte estimation so `tokenScale` stays accurate across long tool loops. Every token count in both the pre-compaction notification and the persistent report uses the same provider-calibrated scale, and newly created checkpoints store their provider-reported output token count (`details.checkpoint.outputTokens`) so checkpoint sizes remain stable across subsequent compactions. The UI takes the larger of its calibrated structural and reported-prefix-anchored after estimates; conservative UTF-8 bytes/3 accounting remains internal for fit/safety decisions and structured debug audits.
 ## Configuration
 
 Configuration is merged from:

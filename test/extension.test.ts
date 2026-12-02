@@ -44,13 +44,18 @@ test("CompactionReport renders standalone summary and supplemental stats from th
     version: 1 as const,
     trigger: "manual" as const,
     checkpointNumber: 2,
-    context: { before: 29_797, afterEstimated: 7_598, rawTailKept: 8_565 },
+    context: { before: 29_797, afterEstimated: 7_598, rawTailKept: 1_200 },
     compacted: {
       total: 23_565,
       toolCalls: 1_545,
       toolResults: 16_502,
       reasoning: 5_518,
       other: 0,
+    },
+    dialogue: {
+      total: 4_200,
+      user: 3_100,
+      assistant: 1_100,
     },
     checkpoints: {
       total: 397,
@@ -60,8 +65,8 @@ test("CompactionReport renders standalone summary and supplemental stats from th
       ],
     },
     baseContext: {
-      systemPrompt: 5_710,
-      toolDeclarations: 1_103,
+      systemPrompt: 1_500,
+      toolDeclarations: 301,
       otherProviderOverhead: 0,
     },
     compression: 139.4,
@@ -77,18 +82,27 @@ test("CompactionReport renders standalone summary and supplemental stats from th
 
   assert.equal(
     formatCompactionReport(supplemental, false),
-    "manual #2 · 29,797 → ~7,598 tok · compacted ~23,565 tok · 139.4x",
+    "manual #2 · 29,797 → ~7,598 tok (-74.5%) · compacted ~23,565 tok · 139.4x",
   )
   const expanded = formatCompactionReport(supplemental, true)
-  assert.match(expanded, /raw tail kept: ~8,565 tok/)
-  assert.match(expanded, /checkpoints total: ~397 tok/)
-  assert.match(expanded, /checkpoint #1: ~228 tok/)
-  assert.match(expanded, /checkpoint #2: ~169 tok \(new\)/)
-  assert.match(expanded, /compacted content:/)
-  assert.match(expanded, /base context:/)
+  assert.match(expanded, /manual #2 · 29,797 → ~7,598 tok \(-74\.5%\)/)
+  assert.match(expanded, /compacted: ~23,565 tok → checkpoint #2 \(~169 tok, 139\.4x\)/)
+  assert.match(expanded, /tool results: ~16,502 \| tool calls: ~1,545 \| reasoning: ~5,518/)
   assert.match(expanded, /covered user messages: 2/)
+  assert.match(expanded, /context after \(~7,598 tok\):/)
+  assert.match(expanded, /base: ~1,801 tok \(system ~1,500, tools ~301\)/)
+  assert.match(expanded, /dialogue: ~4,200 tok \(user ~3,100, assistant ~1,100\)/)
+  assert.match(expanded, /checkpoints \(2\): ~397 tok/)
+  assert.match(expanded, /#1: ~228 \| #2: ~169 \(new\)/)
+  assert.match(expanded, /raw tail kept: ~1,200 tok/)
   assert.doesNotMatch(expanded, /tools\/results summary:/)
   assert.match(formatCompactionReport(standalone, true), /tools\/results summary:\n\nSUMMARY BODY/)
+
+  // Legacy reports persisted without `dialogue` still render cleanly.
+  const { dialogue: _legacyOmitted, ...legacyBase } = base
+  const legacyExpanded = formatCompactionReport({ ...legacyBase, mode: "supplemental" }, true)
+  assert.doesNotMatch(legacyExpanded, /dialogue:/)
+  assert.match(legacyExpanded, /checkpoints \(2\): ~397 tok/)
 })
 
 function setup(config?: {
@@ -548,7 +562,7 @@ test("certification: a latest tool batch crossing the fitted 50k reserve trigger
     assert.equal(reportEntry.data.trigger, "reserve threshold")
     assert.equal(reportEntry.data.summary, "MOCK SUMMARY")
     assert.equal(reportEntry.data.checkpointNumber, 1)
-    assert.match(calls.notifications.at(-1)!.message, /reserve threshold/)
+    assert.match(calls.notifications.at(-1)!.message, /auto compaction · context 41,114 \/ 50,000 tok/)
     assert.ok(calls.complete[0].options.maxTokens > 0)
     assert.ok(calls.complete[0].options.maxTokens <= 8_886)
   } finally {
@@ -645,7 +659,7 @@ test("certification: a 500k preserve window uses the fitted 29,575-token reserve
     assert.equal(reportEntry.data.trigger, "reserve threshold")
     assert.equal(reportEntry.data.summary, "MOCK SUMMARY")
     assert.equal(reportEntry.data.checkpointNumber, 1)
-    assert.ok(calls.notifications.some((notice) => /reserve threshold/.test(notice.message)))
+    assert.ok(calls.notifications.some((notice) => /auto compaction · context/.test(notice.message)))
   } finally {
     ws.cleanup()
   }
@@ -832,7 +846,7 @@ assert.equal(reportEntry.data.summary, "RECOVERED SUMMARY")
 assert.equal(reportEntry.data.checkpointNumber, 1)
 const renderedReport = formatCompactionReport(reportEntry.data, true)
 assert.match(renderedReport, /compacted: ~[1-9][0-9,]* tok/)
-assert.match(renderedReport, /base context:/)
+assert.match(renderedReport, /context after \(~[0-9,]+ tok\):/)
 } finally {
 ws.cleanup()
 }
@@ -1272,12 +1286,13 @@ test("preserveDialogue reports reserve-threshold compaction and keeps the newest
     assert.doesNotMatch(summaryRequestText, /LATEST RAW RESULT/)
     const renderedReport = formatCompactionReport(reportEntry.data, true)
     assert.match(renderedReport, /87,026 → ~[0-9,]+ tok/)
-    assert.match(renderedReport, /checkpoints total: ~[0-9,]+ tok/)
-    assert.match(renderedReport, /compacted content:/)
-    assert.match(renderedReport, /base context:/)
+    assert.match(renderedReport, /checkpoints \(1\): ~[0-9,]+ tok/)
+    assert.match(renderedReport, /context after \(~[0-9,]+ tok\):/)
+    assert.match(renderedReport, /dialogue: ~[0-9,]+ tok/)
+    assert.match(renderedReport, /base: ~[0-9,]+ tok/)
     const persistentReport = formatPersistentCompactionReport(reportEntry.data)
     assert.match(persistentReport, /raw tail kept: ~[0-9,]+ tok/)
-    assert.match(persistentReport, /checkpoints total: ~[0-9,]+ tok/)
+    assert.match(persistentReport, /checkpoints \(1\): ~[0-9,]+ tok/)
     assert.match(persistentReport, /tools\/results summary:/)
     assert.match(persistentReport, /MOCK SUMMARY/)
     const pressure = readRecords(debugFile).find(
@@ -1477,9 +1492,10 @@ test("manual compact always runs the preserve-dialogue checkpoint path", async (
     assert.equal(calls.entryRenderers.has("cache-compact-report-v1"), true)
     const persistentReport = formatPersistentCompactionReport(reportEntry.data)
     assert.match(persistentReport, /raw tail kept: ~[0-9,]+ tok/)
-    assert.match(persistentReport, /checkpoints total: ~[0-9,]+ tok/)
-    assert.match(persistentReport, /compacted content:/)
-    assert.match(persistentReport, /base context:/)
+    assert.match(persistentReport, /checkpoints \(1\): ~[0-9,]+ tok/)
+    assert.match(persistentReport, /context after \(~[0-9,]+ tok\):/)
+    assert.match(persistentReport, /dialogue: ~[0-9,]+ tok/)
+    assert.match(persistentReport, /base: ~[0-9,]+ tok/)
     assert.doesNotMatch(persistentReport, /tools\/results summary:/)
     assert.equal(
       calls.notifications.some((notice) => /compact complete: manual/.test(notice.message)),
@@ -2988,7 +3004,125 @@ test("a cold cache miss does not suppress the unusable-summary retry", async () 
     })
     assert.equal(await handler(event(), ctx), undefined)
     assert.equal(calls.complete.length, 2, "cache miss incorrectly suppressed the retry")
-  } finally {
-    ws.cleanup()
-  }
-})
+    } finally {
+      ws.cleanup()
+    }
+  })
+
+  test("calibrated token accounting ignores thinkingSignature, keeps completed-reply thinking out of raw tail, and persists checkpoint outputTokens", async () => {
+    const ws = tempWorkspace({ preserveDialogue: true })
+    process.env.PI_CODING_AGENT_DIR = ws.agentDir
+    try {
+      const hugeSignature = "S".repeat(240_000)
+      const oldToolAssistant: AssistantMessage = {
+        ...assistant([
+          { type: "thinking", thinking: "brief note", thinkingSignature: hugeSignature } as any,
+          { type: "toolCall", id: "call-1", name: "read", arguments: { path: "src/a.ts" } },
+        ], "toolUse"),
+        usage: { input: 2_000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 2_100, cost: {} } as any,
+      }
+      const oldToolResult = {
+        role: "toolResult",
+        toolCallId: "call-1",
+        toolName: "read",
+        content: [{ type: "text", text: "X".repeat(12_000) }],
+        details: { verboseLog: "D".repeat(60_000) },
+        isError: false,
+        timestamp: Date.now(),
+      }
+      const completedWithThinking: AssistantMessage = {
+        ...assistant([
+          { type: "thinking", thinking: "T".repeat(9_000), thinkingSignature: hugeSignature } as any,
+          { type: "text", text: "Completed reply text." },
+        ], "stop"),
+        usage: { input: 10_000, output: 120, cacheRead: 0, cacheWrite: 0, totalTokens: 10_120, cost: {} } as any,
+      }
+      const tailAssistant: AssistantMessage = {
+        ...assistant([
+          { type: "toolCall", id: "call-2", name: "read", arguments: { path: "src/b.ts" } },
+        ], "toolUse"),
+        usage: { input: 42_000, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 42_050, cost: {} } as any,
+      }
+      const tailResult = {
+        role: "toolResult",
+        toolCallId: "call-2",
+        toolName: "read",
+        content: [{ type: "text", text: "Y".repeat(600) }],
+        isError: false,
+        timestamp: Date.now(),
+      }
+      const branchEntries: any[] = [
+        { type: "message", id: "u1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: "Investigate bug", timestamp: 1 } },
+        { type: "message", id: "a1", parentId: "u1", timestamp: "2026-01-01T00:00:01.000Z", message: oldToolAssistant },
+        { type: "message", id: "t1", parentId: "a1", timestamp: "2026-01-01T00:00:02.000Z", message: oldToolResult },
+        { type: "message", id: "a2", parentId: "t1", timestamp: "2026-01-01T00:00:03.000Z", message: completedWithThinking },
+        { type: "message", id: "u2", parentId: "a2", timestamp: "2026-01-01T00:00:04.000Z", message: { role: "user", content: "Follow up", timestamp: 4 } },
+        { type: "message", id: "a3", parentId: "u2", timestamp: "2026-01-01T00:00:05.000Z", message: tailAssistant },
+        { type: "message", id: "t2", parentId: "a3", timestamp: "2026-01-01T00:00:06.000Z", message: tailResult },
+      ]
+      const summaryText = "## Tool Context\n### User message 1\n" + "Summary detail. ".repeat(220)
+      const summaryResponse: AssistantMessage = {
+        ...assistant([{ type: "text", text: summaryText }], "stop"),
+        usage: { input: 42_000, output: 899, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 42_899, cost: {} } as any,
+      }
+      const { handlers, ctx, calls } = setup({
+        hasUI: true,
+        cwd: ws.cwd,
+        agentDir: ws.agentDir,
+        model: { provider: "mock", id: "test-model", contextWindow: 50_000 },
+        contextUsage: { tokens: 42_500, contextWindow: 50_000, percent: 85 },
+        messages: [
+          { role: "system", content: "System prompt." },
+          ...branchEntries.map((entry) => entry.message),
+        ],
+        entries: branchEntries,
+        branchEntries,
+        response: summaryResponse,
+      })
+
+      const result = (await handlers.get("turn_end")!(
+        {
+          message: tailAssistant,
+          messageEntryId: "a3",
+          toolResults: [tailResult],
+          entries: [],
+          continue: true,
+        },
+        ctx,
+      )) as any
+
+      const notice = calls.notifications.find((n) => /auto compaction · context/.test(n.message))
+      assert.ok(notice, "expected calibrated auto compaction notification")
+      assert.match(notice.message, /base ~[0-9,]+ \| dialogue ~[0-9,]+ \| checkpoints \(0\) ~0 \| to compact ~[0-9,]+ \| tail ~[0-9,]+/)
+      const toCompactMatch = notice.message.match(/to compact ~([0-9,]+)/)
+      assert.ok(toCompactMatch)
+      const toCompactShown = Number(toCompactMatch[1].replace(/,/g, ""))
+      assert.ok(toCompactShown > 0 && toCompactShown <= 42_500, `expected calibrated to compact <= 42500, got ${toCompactShown}`)
+
+          const checkpoint = result.entries.find(
+            (entry: any) => entry.type === "custom_message" && entry.customType === "cache-compact-preserve-checkpoint",
+          )
+          assert.ok(checkpoint)
+          // Includes 899 model output tokens plus the calibrated wrapper (checkpoint heading + read-files appendix).
+          const persistedTokens = checkpoint.details.checkpoint.outputTokens
+          assert.ok(persistedTokens > 899 && persistedTokens < 950, `expected 899 < outputTokens < 950, got ${persistedTokens}`)
+
+          const reportEntry = result.entries.find(
+            (entry: any) => entry.type === "custom" && entry.customType === "cache-compact-report-v1",
+          )
+          assert.ok(reportEntry)
+          assert.equal(reportEntry.data.checkpoints.items[0].tokens, persistedTokens)
+          assert.equal(reportEntry.data.checkpoints.total, persistedTokens)
+          assert.ok(reportEntry.data.dialogue && reportEntry.data.dialogue.total > 0)
+          // Raw tail is only ~600 bytes of tool result + tiny tool call; completed-reply thinking (9KB) must NOT leak into rawTailKept.
+          assert.ok(
+            reportEntry.data.context.rawTailKept < 2_000,
+            `expected rawTailKept < 2000 (no leaked completed-reply thinking), got ${reportEntry.data.context.rawTailKept}`,
+          )
+          const rendered = formatPersistentCompactionReport(reportEntry.data)
+          assert.match(rendered, new RegExp(`#1: ~${persistedTokens} \\(new\\)`))
+          assert.match(rendered, /dialogue: ~[0-9,]+ tok/)
+        } finally {
+          ws.cleanup()
+        }
+      })

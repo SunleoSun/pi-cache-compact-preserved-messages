@@ -57,7 +57,7 @@ const report = (label, detail) => {
 // 1. Request parameters (max_tokens etc. differ legitimately; note them).
 const paramDiff = []
 for (const key of new Set([...Object.keys(pa), ...Object.keys(pb)])) {
-  if (key === "messages" || key === "tools") continue
+  if (key === "messages" || key === "input" || key === "instructions" || key === "tools") continue
   if (json(pa[key]) !== json(pb[key])) paramDiff.push(`  ${key}: ${clip(json(pa[key]), 80)} -> ${clip(json(pb[key]), 80)}`)
 }
 if (paramDiff.length) console.log(`\n== parameters (may be intentional)\n${paramDiff.join("\n")}`)
@@ -87,9 +87,16 @@ if (json(ta) !== json(tb)) {
   report("tools diverge (cache-breaking)", lines.join("\n"))
 }
 
-// 3. Messages — byte-level prefix comparison.
-const ma = Array.isArray(pa.messages) ? pa.messages : []
-const mb = Array.isArray(pb.messages) ? pb.messages : []
+// 3. Messages — byte-level prefix comparison (Chat Completions `messages` or Responses API `input`).
+const extractMessages = (p) => {
+  if (Array.isArray(p.messages)) return p.messages
+  if (!Array.isArray(p.input)) return []
+  return typeof p.instructions === "string" && p.instructions.length > 0
+    ? [{ role: "system", content: p.instructions }, ...p.input]
+    : p.input
+}
+const ma = extractMessages(pa)
+const mb = extractMessages(pb)
 let shared = 0
 while (shared < Math.min(ma.length, mb.length) && json(ma[shared]) === json(mb[shared])) shared++
 console.log(`\nmessages: ${variantA}=${ma.length}, ${variantB}=${mb.length}, shared prefix=${shared}`)

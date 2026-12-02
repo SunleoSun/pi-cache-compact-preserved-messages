@@ -987,8 +987,85 @@ test("calibration changes what fits", () => {
       usage: { input: 6000, cacheRead: 0, cacheWrite: 0 },
     },
     { role: "user", content: "y".repeat(60_000) },
-  ]
-  const args = { contextWindow: 30_000, maxTokens: 4096, messages, ask: "summarize" }
-  assert.equal(continuationFits(args), false) // ~20k estimated tokens for 60kB
-  assert.equal(continuationFits({ ...args, scale: 0.1 }), true) // calibrated down
-})
+    ]
+    const args = { contextWindow: 30_000, maxTokens: 4096, messages, ask: "summarize" }
+    assert.equal(continuationFits(args), false) // ~20k estimated tokens for 60kB
+    assert.equal(continuationFits({ ...args, scale: 0.1 }), true) // calibrated down
+  })
+
+  test("token estimation and tokenScale ignore thinkingSignature and non-prompt metadata", () => {
+    const hugeSignature = "A".repeat(300_000)
+    const plain = [
+      { role: "user", content: "x".repeat(3_000) },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "short plan" },
+          { type: "toolCall", id: "c1", name: "read", arguments: { path: "src/a.ts" } },
+        ],
+      },
+      { role: "toolResult", toolCallId: "c1", toolName: "read", content: [{ type: "text", text: "ok" }] },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "done" }],
+        usage: { input: 1_100, cacheRead: 0, cacheWrite: 0 },
+      },
+    ]
+    const withSignaturesAndMeta = [
+      { role: "user", content: "x".repeat(3_000), timestamp: 1234567890 },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "short plan", thinkingSignature: hugeSignature },
+          { type: "toolCall", id: "c1", name: "read", arguments: { path: "src/a.ts" } },
+        ],
+        api: "openai-responses",
+        provider: "openai-codex",
+        model: "gpt-6.2-sol",
+        stopReason: "toolUse",
+        timestamp: 1234567891,
+        usage: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 600, cost: { total: 0 } },
+      },
+      {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "read",
+        content: [{ type: "text", text: "ok" }],
+        details: { hugeDebugBlob: "B".repeat(50_000) },
+        timestamp: 1234567892,
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "done" }],
+        usage: { input: 1_100, cacheRead: 0, cacheWrite: 0 },
+      },
+    ]
+
+    assert.equal(
+      estimateMessagesTokens(withSignaturesAndMeta.slice(0, 3)),
+      estimateMessagesTokens(plain.slice(0, 3)),
+    )
+    assert.equal(tokenScale(withSignaturesAndMeta as any), tokenScale(plain as any))
+    assert.ok(tokenScale(withSignaturesAndMeta as any) > 0.8)
+      // Extra prompt tokens (e.g. tool declarations) are included in the denominator when provided.
+      const withoutTools = tokenScale(plain as any)
+      const withTools = tokenScale(plain as any, 500)
+      assert.ok(withTools < withoutTools)
+
+      // Anthropic redacted_thinking base64 blobs are also stripped before sizing.
+      const redacted = [
+        {
+          role: "assistant",
+          content: [
+            { type: "redacted_thinking", data: hugeSignature },
+            { type: "text", text: "ok" },
+          ],
+        },
+        ]
+        assert.ok(estimateMessagesTokens(redacted) < 50)
+
+        const responsesReasoning = [
+          { type: "reasoning", summary: [{ type: "summary_text", text: "plan" }], encrypted_content: hugeSignature },
+        ]
+        assert.ok(estimateMessagesTokens(responsesReasoning) < 50)
+      })

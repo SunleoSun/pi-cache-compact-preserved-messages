@@ -660,17 +660,69 @@ export function promptTokensOf(message: unknown): number | undefined {
 const BYTES_PER_TOKEN = 3
 const UTF8_ENCODER = new TextEncoder()
 
-function byteLength(value: unknown): number {
-try {
-const serialized = JSON.stringify(value)
-return serialized === undefined ? 0 : UTF8_ENCODER.encode(serialized).byteLength
-} catch {
-return UTF8_ENCODER.encode(String(value)).byteLength
+const NON_PROMPT_MESSAGE_KEYS = new Set([
+  "usage",
+  "cost",
+  "api",
+  "provider",
+  "model",
+  "stopReason",
+  "timestamp",
+  "details",
+  "errorMessage",
+  "display",
+  "customType",
+])
+
+const NON_PROMPT_THINKING_KEYS = new Set([
+  "thinkingSignature",
+  "signature",
+  "encrypted_content",
+])
+
+/**
+ * Strip local transport/accounting metadata and opaque encrypted reasoning
+ * signatures before sizing a message. Those fields are never tokenized as
+ * ordinary prompt text (e.g. OpenAI/Anthropic `thinkingSignature` blobs can
+ * be megabytes of base64), so including them collapses `tokenScale` and
+ * distorts both UI reports and delta-only fit checks.
+ */
+function stripNonPromptFields(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripNonPromptFields)
+  if (typeof value !== "object" || value === null) return value
+  const record = value as Record<string, unknown>
+  if (record.type === "redacted_thinking") {
+    return { type: "redacted_thinking" }
+  }
+  if (record.type === "thinking" || record.type === "reasoning") {
+    const cleaned: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(record)) {
+      if (!NON_PROMPT_THINKING_KEYS.has(key)) cleaned[key] = entry
+    }
+    return cleaned
+  }
+  if (typeof record.role === "string") {
+    const cleaned: Record<string, unknown> = {}
+    for (const [key, entry] of Object.entries(record)) {
+      if (NON_PROMPT_MESSAGE_KEYS.has(key)) continue
+      cleaned[key] = key === "content" ? stripNonPromptFields(entry) : entry
+    }
+    return cleaned
+  }
+  return value
 }
+
+function byteLength(value: unknown): number {
+  try {
+    const serialized = JSON.stringify(value)
+    return serialized === undefined ? 0 : UTF8_ENCODER.encode(serialized).byteLength
+  } catch {
+    return UTF8_ENCODER.encode(String(value)).byteLength
+  }
 }
 
 function estimatedTokens(value: unknown): number {
-  return Math.ceil(byteLength(value) / BYTES_PER_TOKEN)
+  return Math.ceil(byteLength(stripNonPromptFields(value)) / BYTES_PER_TOKEN)
 }
 
 /**
@@ -684,17 +736,23 @@ function estimatedTokens(value: unknown): number {
  * inert. Clamped, because a bad ratio is worse than none: it is only ever a
  * correction to an estimate that has to stay in the same ballpark.
  */
-export function tokenScale(messages: readonly unknown[]): number {
-for (let index = messages.length - 1; index >= 0; index--) {
-const reported = promptTokensOf(messages[index])
-if (reported === undefined) continue
-const estimated = estimateMessagesTokens(messages.slice(0, index))
-if (estimated <= 0) continue
-const ratio = reported / estimated
-if (!Number.isFinite(ratio)) continue
-return Math.min(5, Math.max(0.2, ratio))
-}
-return 1
+export function tokenScale(messages: readonly unknown[], extraEstimatedTokens = 0): number {
+  const extra =
+    typeof extraEstimatedTokens === "number" &&
+    Number.isFinite(extraEstimatedTokens) &&
+    extraEstimatedTokens > 0
+      ? extraEstimatedTokens
+      : 0
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const reported = promptTokensOf(messages[index])
+    if (reported === undefined) continue
+    const estimated = estimateMessagesTokens(messages.slice(0, index)) + extra
+    if (estimated <= 0) continue
+    const ratio = reported / estimated
+    if (!Number.isFinite(ratio)) continue
+    return Math.min(5, Math.max(0.2, ratio))
+  }
+  return 1
 }
 
 /**

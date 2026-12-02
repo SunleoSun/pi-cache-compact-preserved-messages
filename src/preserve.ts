@@ -25,6 +25,8 @@ export type CacheCompactDetails = {
     coveredUserMessages?: number[]
     /** First raw branch entry deliberately left after this checkpoint. */
     rawTailStartEntryId?: string
+    /** Provider-reported output tokens for the generated summary text, when available. */
+    outputTokens?: number
   }
 }
 
@@ -367,6 +369,25 @@ function entryIndexOrEnd(
   return index >= 0 ? index : branchEntries.length
 }
 
+/** Raw model-visible messages retained from `rawTailStartEntryId` onward. */
+export function preserveDialogueRawTailMessages(
+  branchEntries: readonly SessionEntry[],
+  rawTailStartEntryId: string | undefined,
+): AgentMessage[] {
+  if (!rawTailStartEntryId) return []
+  const tailStart = branchEntries.findIndex(
+    (entry) => "id" in entry && entry.id === rawTailStartEntryId,
+  )
+  if (tailStart < 0) return []
+  const edits = latestEdits(branchEntries)
+  return branchEntries
+    .slice(tailStart)
+    .filter((entry) => !isPreserveDialogueCheckpoint(entry))
+    .flatMap((entry) =>
+      entryMessages(entry, "id" in entry ? edits.get(entry.id as string) : undefined),
+    )
+}
+
 /** Raw model-visible messages not yet owned by an immutable checkpoint. */
 export function preserveDialogueDeltaMessages(
   branchEntries: readonly SessionEntry[],
@@ -548,6 +569,9 @@ export function preserveDialogueBoundaryEntries(args: {
       number: scope.nextCheckpointNumber,
       coveredUserMessages: scope.coveredUserMessages,
       ...(args.rawTailStartEntryId ? { rawTailStartEntryId: args.rawTailStartEntryId } : {}),
+      ...(args.details.checkpoint?.outputTokens !== undefined
+        ? { outputTokens: args.details.checkpoint.outputTokens }
+        : {}),
     },
   }
   drafts.push({
@@ -581,6 +605,9 @@ export function previewPreservedContextAfterCheckpoint(args: {
       number: scope.nextCheckpointNumber,
       coveredUserMessages: scope.coveredUserMessages,
       ...(args.rawTailStartEntryId ? { rawTailStartEntryId: args.rawTailStartEntryId } : {}),
+      ...(args.details.checkpoint?.outputTokens !== undefined
+        ? { outputTokens: args.details.checkpoint.outputTokens }
+        : {}),
     },
   }
   const checkpoint = {
